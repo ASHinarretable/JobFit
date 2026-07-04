@@ -2,7 +2,7 @@
 JobFit — FastAPI Backend
 Entry point. Runs the multi-agent analysis pipeline.
 """
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from agents.graph import run_analysis
 from agents.resume_parser import parse_resume
@@ -14,6 +14,9 @@ from scraper.registry import all_companies
 from scraper.contacts import discover_contacts
 from scraper.recruiter_search import find_recruiters
 from analytics.autopsy import run_autopsy
+from store import client as store_client, repo
+from store.auth import get_current_user
+from integrations.gmail import create_draft, GmailError
 from utils.pdf_extractor import extract_text
 import uvicorn, os, time
 from collections import deque
@@ -86,9 +89,21 @@ async def analyze(
     request: Request,
     resume_file: UploadFile = File(None),
     resume_text: str = Form(None),
-    job_description: str = Form(...)
+    job_description: str = Form(...),
+    company: str = Form(""),          # optional — for the interaction log
+    user: dict = Depends(get_current_user),
 ):
     _check_rate_limit(request.client.host if request.client else "unknown")
+
+    # Freemium gate: a "tailor" is the metered action. Pro/dev = unlimited.
+    quota = await repo.check_quota(user, "tailor")
+    if not quota["allowed"]:
+        raise HTTPException(
+            402,
+            f"You've used all {quota['limit']} free tailors this month. "
+            "Upgrade to Pro for unlimited tailoring.",
+        )
+
     raw_resume = await _resolve_resume(resume_file, resume_text)
 
     if not job_description.strip():
@@ -96,8 +111,20 @@ async def analyze(
     if len(job_description) > MAX_JD_CHARS:
         raise HTTPException(413, f"Job description too long (max {MAX_JD_CHARS} chars).")
 
-    # ── Run the 4-agent LangGraph pipeline ──────────────────
-    return await run_analysis(raw_resume, job_description)
+    result = await run_analysis(raw_resume, job_description)
+
+    # Meter the usage and log the interaction (both no-ops when store disabled).
+    await repo.log_usage(user["id"], "tailor")
+    await repo.log_interaction(
+        user["id"], "tailor",
+        company=company or None,
+        match_score=result.get("match_score"),
+    )
+
+    # Surface remaining quota so the UI can render the freemium counter.
+    after = await repo.check_quota(user, "tailor")
+    result["_quota"] = after
+    return result
 
 
 @app.post("/jobs/search")
@@ -259,8 +286,8 @@ async def interview_prep(
 @app.post("/analytics/autopsy")
 def analytics_autopsy(payload: dict):
     """
-    Application autopsy — funnel metrics, score correlation, and plain-language
-    insights from the user's own application history.
+    Stateless application autopsy — caller passes the application records.
+    Handy for the extension / testing. For a logged-in user, prefer /me/autopsy.
 
     Body: {"applications": [ {company, match_score, tailored, outreach_sent, status}, ... ]}
     """
@@ -268,6 +295,122 @@ def analytics_autopsy(payload: dict):
     if not isinstance(applications, list):
         raise HTTPException(400, "'applications' must be a list of records.")
     return run_autopsy(applications)
+
+
+# ════════════════════════════════════════════════════════════
+#  USER STORE  (auth-gated; all no-op / dev-user when store disabled)
+# ════════════════════════════════════════════════════════════
+@app.get("/me")
+async def me(user: dict = Depends(get_current_user)):
+    """Current user + freemium quota. The frontend calls this right after login."""
+    await repo.upsert_profile(user)   # mirror auth user into profiles
+    quota = await repo.check_quota(user, "tailor")
+    return {
+        "id": user["id"],
+        "email": user.get("email"),
+        "plan": quota["plan"],
+        "quota": quota,
+        "store_enabled": store_client.is_enabled(),
+    }
+
+
+@app.get("/me/resume")
+async def get_my_resume(user: dict = Depends(get_current_user)):
+    """Return the user's stored primary resume (so the extension needn't re-upload)."""
+    resume = await repo.get_primary_resume(user["id"])
+    if not resume:
+        raise HTTPException(404, "No saved resume yet.")
+    return resume
+
+
+@app.post("/me/resume")
+async def save_my_resume(
+    resume_file: UploadFile = File(None),
+    resume_text: str = Form(None),
+    user: dict = Depends(get_current_user),
+):
+    """Save/replace the user's primary resume (raw text + parsed)."""
+    raw_resume = await _resolve_resume(resume_file, resume_text)
+    parsed = await parse_resume(raw_resume)
+    await repo.save_primary_resume(user["id"], raw_resume, parsed)
+    return {"saved": True, "store_enabled": store_client.is_enabled()}
+
+
+@app.post("/interactions")
+async def log_interaction(payload: dict, user: dict = Depends(get_current_user)):
+    """
+    Record a personalisation signal (the collaborative-filtering asset).
+    Body: {event, job_id?, company?, title?, match_score?, meta?}
+    event ∈ view | dismiss | not_interested | more_like_this | apply | outreach_sent
+    """
+    event = (payload or {}).get("event")
+    if not event:
+        raise HTTPException(400, "'event' is required.")
+    await repo.log_interaction(
+        user["id"], event,
+        job_id=payload.get("job_id"), company=payload.get("company"),
+        title=payload.get("title"), match_score=payload.get("match_score"),
+        meta=payload.get("meta"),
+    )
+    return {"logged": True, "store_enabled": store_client.is_enabled()}
+
+
+@app.get("/me/applications")
+async def my_applications(user: dict = Depends(get_current_user)):
+    return {"applications": await repo.list_applications(user["id"])}
+
+
+@app.post("/me/applications")
+async def add_my_application(payload: dict, user: dict = Depends(get_current_user)):
+    """Track an application. Body: {company, title, job_id?, match_score?, tailored?, outreach_sent?, status?}"""
+    saved = await repo.add_application(user["id"], payload or {})
+    return {"saved": bool(saved) or not store_client.is_enabled(), "application": saved}
+
+
+@app.patch("/me/applications/{app_id}")
+async def update_my_application(app_id: int, payload: dict, user: dict = Depends(get_current_user)):
+    status = (payload or {}).get("status")
+    if not status:
+        raise HTTPException(400, "'status' is required.")
+    await repo.update_application_status(user["id"], app_id, status)
+    return {"updated": True}
+
+
+@app.get("/me/autopsy")
+async def my_autopsy(user: dict = Depends(get_current_user)):
+    """Application autopsy over the logged-in user's stored application history."""
+    apps = await repo.list_applications(user["id"])
+    return run_autopsy(apps)
+
+
+@app.post("/gmail/draft")
+async def gmail_draft(payload: dict, user: dict = Depends(get_current_user)):
+    """
+    Create a Gmail DRAFT (never sends) from an approved outreach message.
+
+    Body: {google_access_token, to, subject, body, company?, title?}
+    The token is the Google provider token from the user's Supabase login,
+    which must include the gmail.compose scope. Used once, never stored.
+    """
+    p = payload or {}
+    token = p.get("google_access_token", "")
+    try:
+        result = await create_draft(
+            access_token=token,
+            to=p.get("to", ""),
+            subject=p.get("subject", ""),
+            body=p.get("body", ""),
+            from_email=user.get("email"),
+        )
+    except GmailError as e:
+        raise HTTPException(400, str(e))
+
+    # Record that outreach went out (feeds autopsy + personalisation).
+    await repo.log_interaction(
+        user["id"], "outreach_sent",
+        company=p.get("company"), title=p.get("title"),
+    )
+    return result
 
 
 if __name__ == "__main__":
