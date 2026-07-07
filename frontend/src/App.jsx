@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from "react";
-
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+import { useAuth } from "./auth";
+import { postForm } from "./lib/api";
+import Login from "./components/Login";
+import Outreach from "./components/Outreach";
 
 /* ─────────────────────────────────────────────────────────
    Score Ring  (animated SVG circle)
@@ -154,6 +156,8 @@ function Loader() {
    Main App
 ───────────────────────────────────────────────────────── */
 export default function App() {
+  const { authEnabled, loading: authLoading, user, signOut } = useAuth();
+  const [view, setView]       = useState("analyze"); // "analyze" | "outreach"
   const [mode, setMode]       = useState("file");   // "file" | "text"
   const [file, setFile]       = useState(null);
   const [resumeTxt, setResumeTxt] = useState("");
@@ -162,6 +166,7 @@ export default function App() {
   const [result, setResult]   = useState(null);
   const [err, setErr]         = useState("");
   const [tab, setTab]         = useState("score");
+  const [quota, setQuota]     = useState(null);   // freemium counter from /analyze
   const fileRef               = useRef();
 
   const analyze = async () => {
@@ -174,15 +179,25 @@ export default function App() {
       fd.append("job_description", jd);
       if (mode==="file") fd.append("resume_file", file);
       else               fd.append("resume_text", resumeTxt);
-      const res = await fetch(`${API}/analyze`, { method:"POST", body:fd });
-      if (!res.ok) throw new Error(`Server error ${res.status}`);
-      const data = await res.json();
+      const data = await postForm("/analyze", fd);   // attaches the JWT automatically
       setResult(data);
+      if (data._quota) setQuota(data._quota);
       setTab("score");
     } catch(e) {
+      // 402 = out of free tailors; the backend sends a friendly message.
       setErr(e.message || "Analysis failed — is the backend running?");
     } finally { setLoading(false); }
   };
+
+  // Login gate: only when Supabase is configured. Otherwise (dev) run open.
+  if (authEnabled && authLoading) {
+    return (
+      <div style={{ minHeight:"100vh", display:"flex", alignItems:"center", justifyContent:"center" }}>
+        <span style={{ color:"var(--muted)", fontFamily:"'DM Mono',monospace", fontSize:13 }}>Loading…</span>
+      </div>
+    );
+  }
+  if (authEnabled && !user) return <Login />;
 
   const TABS = [
     { id:"score",    label:"Score" },
@@ -216,7 +231,49 @@ export default function App() {
           <span style={{ fontFamily:"'Syne',sans-serif", fontWeight:800, fontSize:18, letterSpacing:"-0.02em" }}>
             Job<span style={{ color:"#6affb4" }}>Fit</span>
           </span>
+
+          {/* View switch */}
+          <nav style={{ display:"flex", gap:4, marginLeft:18 }}>
+            {[["analyze","Analyze"],["outreach","Outreach"]].map(([id,label])=>(
+              <button key={id} onClick={()=>setView(id)} style={{
+                padding:"5px 14px", borderRadius:8, fontSize:12,
+                fontFamily:"'DM Mono',monospace", letterSpacing:"0.04em",
+                background: view===id ? "#6affb418" : "transparent",
+                border: `1px solid ${view===id ? "#6affb440" : "transparent"}`,
+                color: view===id ? "#6affb4" : "var(--muted)", transition:"all .2s",
+              }}>{label}</button>
+            ))}
+          </nav>
         </div>
+
+        {/* User chip: quota counter + email + logout (only when logged in) */}
+        {authEnabled && user && (
+          <div style={{ display:"flex", alignItems:"center", gap:14 }}>
+            {quota && quota.limit != null && (
+              <span style={{
+                fontFamily:"'DM Mono',monospace", fontSize:11,
+                color: quota.remaining > 0 ? "#6affb4" : "#f87171",
+                border:`1px solid ${quota.remaining > 0 ? "#6affb440" : "#f8717140"}`,
+                background: quota.remaining > 0 ? "#6affb412" : "#f8717112",
+                padding:"3px 10px", borderRadius:20,
+              }}>
+                {quota.remaining}/{quota.limit} free tailors left
+              </span>
+            )}
+            <span style={{ fontSize:12, color:"var(--muted)", fontFamily:"'DM Mono',monospace" }}>
+              {user.email}
+            </span>
+            <button onClick={signOut} style={{
+              padding:"5px 12px", borderRadius:8, fontSize:11,
+              fontFamily:"'DM Mono',monospace", letterSpacing:"0.06em",
+              background:"transparent", border:"1px solid var(--border2)",
+              color:"var(--muted)", transition:"all .2s",
+            }}
+              onMouseEnter={e=>{e.currentTarget.style.borderColor="#f87171"; e.currentTarget.style.color="#f87171"}}
+              onMouseLeave={e=>{e.currentTarget.style.borderColor="var(--border2)"; e.currentTarget.style.color="var(--muted)"}}
+            >LOG OUT</button>
+          </div>
+        )}
       </header>
 
       <main style={{ maxWidth:920, margin:"0 auto", padding:"40px 24px 80px" }}>
