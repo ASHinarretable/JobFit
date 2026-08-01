@@ -7,6 +7,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from agents.graph import run_analysis
 from agents.resume_parser import parse_resume
 from agents.jd_parser import parse_jd
+from agents.gap_analyzer import analyze_gaps
+from agents.tailor import tailor_resume
 from agents.outreach import draft_outreach, draft_follow_up
 from agents.interview_prep import prep_interview
 from scraper.search import search_jobs, JobFilters
@@ -17,6 +19,7 @@ from analytics.autopsy import run_autopsy
 from store import client as store_client, repo
 from store.auth import get_current_user
 from integrations.gmail import create_draft, GmailError
+from utils.llm_client import LLMUnavailable
 from utils.pdf_extractor import extract_text
 import uvicorn, os, time
 from collections import deque
@@ -33,7 +36,10 @@ _origins = os.getenv(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in _origins if o.strip()],
-    allow_methods=["POST", "GET"],
+    # Allow ANY localhost port in dev — Vite bumps to 5174/5175 when a port is
+    # taken, and we don't want that to break the app with a CORS 400.
+    allow_origin_regex=r"http://localhost:\d+",
+    allow_methods=["POST", "GET", "OPTIONS", "PATCH"],
     allow_headers=["*"],
 )
 
@@ -41,6 +47,11 @@ app.add_middleware(
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(5 * 1024 * 1024)))  # 5 MB
 MAX_JD_CHARS   = int(os.getenv("MAX_JD_CHARS", "20000"))
 MAX_RESUME_CHARS = int(os.getenv("MAX_RESUME_CHARS", "20000"))
+
+RATE_LIMIT_MSG = (
+    "JobFit's AI is temporarily rate-limited (the free Groq + Gemini daily "
+    "limits are exhausted). Please try again later — capacity resets daily."
+)
 
 # ── Lightweight in-memory per-IP rate limit (single-instance) ─
 # Each /analyze call fans out to 4 LLM requests, so cap how often one
@@ -73,7 +84,15 @@ async def _resolve_resume(resume_file: UploadFile, resume_text: str) -> str:
         file_bytes = await resume_file.read()
         if len(file_bytes) > MAX_FILE_BYTES:
             raise HTTPException(413, f"File too large (max {MAX_FILE_BYTES // (1024*1024)} MB).")
-        raw = extract_text(file_bytes, resume_file.filename)
+        # Never let a bad file crash the request — surface a clean, helpful 400.
+        try:
+            raw = extract_text(file_bytes, resume_file.filename)
+        except Exception:
+            raise HTTPException(
+                422,
+                "Couldn't read text from that file. If it's a scanned/image PDF, "
+                "paste your resume text instead.",
+            )
     elif resume_text and resume_text.strip():
         raw = resume_text.strip()[:MAX_RESUME_CHARS]
     else:
@@ -95,7 +114,48 @@ async def analyze(
 ):
     _check_rate_limit(request.client.host if request.client else "unknown")
 
-    # Freemium gate: a "tailor" is the metered action. Pro/dev = unlimited.
+    # Analysis (scoring + gaps) is FREE — it's the hook. The metered "tailor"
+    # action is the full resume rewrite in /tailor.
+    raw_resume = await _resolve_resume(resume_file, resume_text)
+
+    if not job_description.strip():
+        raise HTTPException(400, "Job description cannot be empty.")
+    if len(job_description) > MAX_JD_CHARS:
+        raise HTTPException(413, f"Job description too long (max {MAX_JD_CHARS} chars).")
+
+    try:
+        result = await run_analysis(raw_resume, job_description)
+    except LLMUnavailable:
+        raise HTTPException(503, RATE_LIMIT_MSG)
+
+    await repo.log_interaction(
+        user["id"], "view",
+        company=company or None,
+        match_score=result.get("match_score"),
+    )
+
+    # Informational quota for the header counter (does NOT consume a tailor).
+    result["_quota"] = await repo.check_quota(user, "tailor")
+    return result
+
+
+@app.post("/tailor")
+async def tailor(
+    request: Request,
+    resume_file: UploadFile = File(None),
+    resume_text: str = Form(None),
+    job_description: str = Form(...),
+    job_title: str = Form(""),
+    company: str = Form(""),
+    user: dict = Depends(get_current_user),
+):
+    """
+    The metered "tailor" action: score the original resume, produce a full
+    tailored version, then RE-SCORE the tailored document so the before/after
+    ATS numbers are both real. Saves the result to the user's history.
+    """
+    _check_rate_limit(request.client.host if request.client else "unknown")
+
     quota = await repo.check_quota(user, "tailor")
     if not quota["allowed"]:
         raise HTTPException(
@@ -104,27 +164,77 @@ async def analyze(
             "Upgrade to Pro for unlimited tailoring.",
         )
 
-    raw_resume = await _resolve_resume(resume_file, resume_text)
-
+    original_text = await _resolve_resume(resume_file, resume_text)
     if not job_description.strip():
         raise HTTPException(400, "Job description cannot be empty.")
     if len(job_description) > MAX_JD_CHARS:
         raise HTTPException(413, f"Job description too long (max {MAX_JD_CHARS} chars).")
 
-    result = await run_analysis(raw_resume, job_description)
+    try:
+        # Parse once; score the original.
+        jd_data = await parse_jd(job_description)
+        orig_resume_data = await parse_resume(original_text)
+        orig_gap = await analyze_gaps(orig_resume_data, jd_data)
 
-    # Meter the usage and log the interaction (both no-ops when store disabled).
+        # Produce the tailored document, then re-parse + re-score IT (honest "after").
+        tailored = await tailor_resume(original_text, jd_data, orig_gap)
+        tailored_text = tailored.get("tailored_resume", original_text)
+        new_resume_data = await parse_resume(tailored_text)
+        new_gap = await analyze_gaps(new_resume_data, jd_data)
+    except LLMUnavailable:
+        raise HTTPException(503, RATE_LIMIT_MSG)
+
+    record = {
+        "job_title": job_title.strip() or jd_data.get("job_title") or "",
+        "company": company.strip() or jd_data.get("company") or "",
+        "jd_text": job_description[:MAX_JD_CHARS],
+        "original_text": original_text,
+        "tailored_text": tailored_text,
+        "original_score": orig_gap.get("overall_score", 0),
+        "tailored_score": new_gap.get("overall_score", 0),
+        "changes": tailored.get("changes", []),
+    }
+
+    # Meter + persist + log (all no-ops / best-effort when store disabled).
     await repo.log_usage(user["id"], "tailor")
-    await repo.log_interaction(
-        user["id"], "tailor",
-        company=company or None,
-        match_score=result.get("match_score"),
-    )
+    saved = await repo.save_tailored(user["id"], record)
+    await repo.log_interaction(user["id"], "tailor", company=record["company"],
+                               match_score=record["tailored_score"])
 
-    # Surface remaining quota so the UI can render the freemium counter.
-    after = await repo.check_quota(user, "tailor")
-    result["_quota"] = after
-    return result
+    return {
+        **record,
+        "id": saved.get("id") if saved else None,
+        "original_sections": orig_gap.get("section_scores", {}),
+        "tailored_sections": new_gap.get("section_scores", {}),
+        "_quota": await repo.check_quota(user, "tailor"),
+    }
+
+
+@app.post("/tailor/rescore")
+async def tailor_rescore(payload: dict, user: dict = Depends(get_current_user)):
+    """Re-score an edited tailored resume against the JD (free — no tailor spent)."""
+    text = (payload or {}).get("resume_text", "")
+    jd = (payload or {}).get("job_description", "")
+    if not text.strip() or not jd.strip():
+        raise HTTPException(400, "resume_text and job_description are required.")
+    jd_data = await parse_jd(jd)
+    rd = await parse_resume(text)
+    gap = await analyze_gaps(rd, jd_data)
+    return {"score": gap.get("overall_score", 0), "sections": gap.get("section_scores", {})}
+
+
+@app.get("/me/tailored")
+async def my_tailored(user: dict = Depends(get_current_user)):
+    """List the user's saved tailored resumes (history)."""
+    return {"tailored": await repo.list_tailored(user["id"])}
+
+
+@app.get("/me/tailored/{tid}")
+async def my_tailored_one(tid: int, user: dict = Depends(get_current_user)):
+    rec = await repo.get_tailored(user["id"], tid)
+    if not rec:
+        raise HTTPException(404, "Not found.")
+    return rec
 
 
 @app.post("/jobs/search")

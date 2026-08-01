@@ -9,7 +9,8 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict
 from utils.json_utils import extract_json
-from utils.llm_client import get_client
+from utils.llm_client import complete_json, LLMUnavailable
+from utils.text_utils import keywords_from_text
 load_dotenv()
 logger = logging.getLogger(__name__)
 MAX_RETRIES = 3
@@ -129,8 +130,19 @@ def _validate(data: dict, raw_text: str) -> dict:
       if not isinstance(validated.get(key), list):
         validated[key] = []
         
-    #deduplicate 
+    #deduplicate
     validated["all_keywords"] = _normalize_keywords(validated["all_keywords"])
+
+    # Safety net: if the LLM couldn't extract keywords (parse failed/degraded)
+    # but we DO have resume text, tokenize the raw text so the gap analyzer never
+    # sees an empty resume and scores everything 0.
+    if len(validated["all_keywords"]) < 5 and raw_text and raw_text.strip():
+        fallback_kws = keywords_from_text(raw_text)
+        validated["all_keywords"] = _normalize_keywords(
+            validated["all_keywords"] + fallback_kws
+        )
+        if not validated["skills"]:
+            validated["skills"] = fallback_kws[:25]
      # deduplicate while preserving order 
     validated["_confidence"] = {
     "has_skills": bool(validated["skills"]),
@@ -164,7 +176,6 @@ def _hash_text(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()[:8]
       
 async def parse_resume(text: str) -> dict:
-    client = get_client()
     truncated_text = _smart_truncate(text, MAX_CHARS)
 
     start_time = time.time()   # latency tracking
@@ -172,22 +183,12 @@ async def parse_resume(text: str) -> dict:
 
     for attempt in range(MAX_RETRIES):
         try:
-            resp = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model="llama-3.3-70b-versatile",
-                    temperature=0.05,
-                    max_tokens=2500,
-                    response_format={"type": "json_object"},
-                    messages=[
-                        {"role": "system", "content": SYSTEM},
-                        {"role": "user", "content": f"Parse this resume:\n\n{truncated_text}"}
-                    ]
-                ),
-                timeout=20
+            # Groq → Gemini failover so a Groq daily-cap 429 doesn't wipe parsing.
+            parsed = await complete_json(
+                SYSTEM,
+                f"Parse this resume:\n\n{truncated_text}",
+                temperature=0.05, max_tokens=2500,
             )
-
-            raw = resp.choices[0].message.content.strip()
-            parsed = extract_json(raw)
 
             # Pydantic validation
             validated = ResumeResponse(**parsed)

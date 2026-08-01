@@ -161,7 +161,7 @@ async def prep_interview(resume_data: dict, jd_data: dict, gap_result: dict | No
     async def call_gemini() -> dict:
         import google.generativeai as genai
         genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-        model = genai.GenerativeModel(model_name="gemini-1.5-flash", system_instruction=SYSTEM)
+        model = genai.GenerativeModel(model_name="gemini-flash-latest", system_instruction=SYSTEM)
         resp = model.generate_content(user_message)
         return extract_json(resp.text)
 

@@ -4,6 +4,7 @@ Domain-level data operations. Everything degrades gracefully when Supabase is
 disabled: reads return safe empties, writes are no-ops, quota is unlimited.
 """
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -12,7 +13,12 @@ from store import client
 logger = logging.getLogger(__name__)
 
 # Freemium: metered actions allowed per calendar month on the free plan.
-FREE_MONTHLY_QUOTA = int(__import__("os").getenv("FREE_MONTHLY_QUOTA", "5"))
+FREE_MONTHLY_QUOTA = int(os.getenv("FREE_MONTHLY_QUOTA", "5"))
+
+# ⚠ TESTING TOGGLE: when True, the monthly cap is bypassed (everyone unlimited).
+# Defaults to True so you can test freely right now. Set DISABLE_QUOTA=false
+# (or flip this default) BEFORE launch to turn the freemium cap back on.
+DISABLE_QUOTA = os.getenv("DISABLE_QUOTA", "true").lower() == "true"
 
 
 def _eq(value: str) -> str:
@@ -111,7 +117,7 @@ async def check_quota(user: dict, action: str) -> dict:
     Returns {allowed, used, limit, plan, remaining}. Pro/dev = unlimited.
     """
     plan = await get_plan(user)
-    if plan == "pro" or user.get("_dev") or not client.is_enabled():
+    if DISABLE_QUOTA or plan == "pro" or user.get("_dev") or not client.is_enabled():
         return {"allowed": True, "used": 0, "limit": None, "plan": plan, "remaining": None}
     used = await usage_this_month(user["id"], action)
     limit = FREE_MONTHLY_QUOTA
@@ -161,6 +167,48 @@ async def add_application(user_id: str, app: dict) -> Optional[dict]:
         return await client.insert("applications", row)
     except Exception as e:
         logger.warning("[repo] add_application failed: %s", e)
+        return None
+
+
+async def save_tailored(user_id: str, record: dict) -> Optional[dict]:
+    """Persist a tailored-resume run so the user can revisit it. Returns the row."""
+    if not client.is_enabled():
+        return None
+    row = {"user_id": user_id, **{k: record[k] for k in (
+        "job_title", "company", "jd_text", "original_text", "tailored_text",
+        "original_score", "tailored_score", "changes",
+    ) if k in record}}
+    try:
+        return await client.insert("tailored_resumes", row)
+    except Exception as e:
+        logger.warning("[repo] save_tailored failed: %s", e)
+        return None
+
+
+async def list_tailored(user_id: str) -> list[dict]:
+    if not client.is_enabled():
+        return []
+    try:
+        return await client.select("tailored_resumes", {
+            "user_id": _eq(user_id),
+            "select": "id,job_title,company,original_score,tailored_score,created_at",
+            "order": "created_at.desc",
+        })
+    except Exception as e:
+        logger.warning("[repo] list_tailored failed: %s", e)
+        return []
+
+
+async def get_tailored(user_id: str, tid: int) -> Optional[dict]:
+    if not client.is_enabled():
+        return None
+    try:
+        rows = await client.select("tailored_resumes", {
+            "id": _eq(str(tid)), "user_id": _eq(user_id), "select": "*", "limit": "1",
+        })
+        return rows[0] if rows else None
+    except Exception as e:
+        logger.warning("[repo] get_tailored failed: %s", e)
         return None
 
 

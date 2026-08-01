@@ -69,6 +69,22 @@ create table if not exists public.applications (
 );
 create index if not exists applications_user_idx on public.applications(user_id, applied_at);
 
+-- ── Tailored resumes (history — revisit past tailors) ─────────
+create table if not exists public.tailored_resumes (
+  id             bigint generated always as identity primary key,
+  user_id        uuid not null references auth.users(id) on delete cascade,
+  job_title      text,
+  company        text,
+  jd_text        text,
+  original_text  text,
+  tailored_text  text,
+  original_score int,
+  tailored_score int,
+  changes        jsonb,
+  created_at     timestamptz not null default now()
+);
+create index if not exists tailored_user_idx on public.tailored_resumes(user_id, created_at);
+
 -- ── Row Level Security ────────────────────────────────────────
 -- The backend uses the SERVICE ROLE key, which bypasses RLS. These policies
 -- matter if the frontend ever queries Supabase directly: a user sees only
@@ -78,6 +94,7 @@ alter table public.resumes      enable row level security;
 alter table public.usage_events enable row level security;
 alter table public.interactions enable row level security;
 alter table public.applications enable row level security;
+alter table public.tailored_resumes enable row level security;
 
 do $$
 begin
@@ -100,6 +117,10 @@ begin
   end if;
   if not exists (select 1 from pg_policies where policyname = 'applications_self') then
     create policy applications_self on public.applications
+      for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+  end if;
+  if not exists (select 1 from pg_policies where policyname = 'tailored_self') then
+    create policy tailored_self on public.tailored_resumes
       for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
   end if;
 end $$;

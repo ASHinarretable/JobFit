@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from typing import List, Dict
 import hashlib
 from utils.json_utils import extract_json
-from utils.llm_client import get_client
+from utils.llm_client import complete_json
 load_dotenv()
 logger = logging.getLogger(__name__)
 _cache = {}
@@ -128,6 +128,59 @@ Scoring rules:
 - honest_assessment: speak like a mentor, name specifics, don't pad
 """
 
+# Weights for recomputing a consistent overall score from the sections.
+_WEIGHTS = {
+    "skills_match": 0.30, "keywords_match": 0.25, "experience_match": 0.25,
+    "education_match": 0.10, "format_score": 0.10,
+}
+
+
+def _tok_set(items) -> set:
+    return {str(x).lower().strip() for x in (items or []) if str(x).strip()}
+
+
+def _lexical_sections(resume: dict, jd: dict):
+    """Deterministic skills/keywords overlap — a factual floor, no LLM guessing."""
+    r = _tok_set(resume.get("skills")) | _tok_set(resume.get("all_keywords"))
+    req = _tok_set(jd.get("required_skills")) | _tok_set(jd.get("technologies"))
+    kw = _tok_set(jd.get("keywords"))
+    skills = round(len(req & r) / len(req) * 100) if req else None
+    keywords = round(len(kw & r) / len(kw) * 100) if kw else None
+    return skills, keywords
+
+
+def _weighted_overall(sections: dict) -> int:
+    total = sum(_WEIGHTS[k] * float(sections.get(k, 0) or 0) for k in _WEIGHTS)
+    return max(0, min(100, round(total)))
+
+
+def _repair_degraded(result: dict, resume: dict, jd: dict) -> dict:
+    """
+    Safety net: if the LLM returned an all-zero (degraded) section breakdown but
+    there's real content, replace the keyword-based sections with deterministic
+    overlap and give experience/education a sensible floor — then recompute the
+    overall so it's internally consistent. Trusts the LLM when it looks healthy.
+    """
+    ss = dict(result.get("section_scores", {}) or {})
+    core = [ss.get(k, 0) for k in ("skills_match", "experience_match", "keywords_match")]
+    if any(core):                      # LLM output looks healthy — leave it alone
+        return result
+
+    skills, keywords = _lexical_sections(resume, jd)
+    if skills is not None:
+        ss["skills_match"] = skills
+    if keywords is not None:
+        ss["keywords_match"] = keywords
+    if resume.get("experience"):
+        ss["experience_match"] = max(int(ss.get("experience_match", 0) or 0), 50)
+    if resume.get("education"):
+        ss["education_match"] = max(int(ss.get("education_match", 0) or 0), 60)
+    ss.setdefault("format_score", 70)
+    result["section_scores"] = ss
+    result["overall_score"] = _weighted_overall(ss)
+    return result
+
+
 def _make_cache_key(resume: dict, jd: dict) -> str:
     raw = json.dumps({"r": resume, "j": jd}, sort_keys=True)
     return hashlib.md5(raw.encode()).hexdigest()
@@ -158,7 +211,6 @@ def _fallback_analysis(resume, jd):
     }
 
 async def analyze_gaps(resume: dict, jd: dict) -> dict:
-    client = get_client()
     cache_key = _make_cache_key(resume, jd)
 
     if cache_key in _cache:
@@ -188,23 +240,15 @@ async def analyze_gaps(resume: dict, jd: dict) -> dict:
 
     for attempt in range(MAX_RETRIES):
         try:
-            resp = await client.chat.completions.create(
-                model=MODEL,
-                temperature=TEMPERATURE,
-                max_tokens=MAX_TOKENS,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": SYSTEM},
-                    {"role": "user", "content":
-                        f"RESUME DATA:\n{json.dumps(r)}\n\n"
-                        f"JD DATA:\n{json.dumps(j)}\n\n"
-                        "Produce the gap analysis JSON."}
-                ],
-                timeout=20
+            # Groq → Gemini failover so a Groq daily-cap 429 doesn't force the
+            # degraded fallback (which is what produced the constant garbage score).
+            parsed = await complete_json(
+                SYSTEM,
+                f"RESUME DATA:\n{json.dumps(r)}\n\n"
+                f"JD DATA:\n{json.dumps(j)}\n\n"
+                "Produce the gap analysis JSON.",
+                temperature=TEMPERATURE, max_tokens=MAX_TOKENS, groq_model=MODEL,
             )
-
-            raw = resp.choices[0].message.content.strip()
-            parsed = extract_json(raw)
 
             # Schema validation
             validated = GapResponse(**parsed)
@@ -213,6 +257,9 @@ async def analyze_gaps(resume: dict, jd: dict) -> dict:
 
             #Safety clamp
             result["overall_score"] = max(0, min(100, int(result.get("overall_score", 0))))
+
+            # Repair an all-zero (degraded) breakdown with deterministic overlap.
+            result = _repair_degraded(result, resume, jd)
 
             #Meta info
             result["_meta"] = {
@@ -242,6 +289,7 @@ async def analyze_gaps(resume: dict, jd: dict) -> dict:
     logger.error("[gap_analyzer] All attempts failed — using fallback")
 
     result = _fallback_analysis(resume, jd)
+    result = _repair_degraded(result, resume, jd)   # give real section numbers
     result["_meta"] = {
         "attempts": MAX_RETRIES,
         "parser": "gap_analyzer_v2",

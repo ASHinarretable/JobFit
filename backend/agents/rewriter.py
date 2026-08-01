@@ -220,7 +220,7 @@ async def rewrite_bullets(bullets: list, keywords: list) -> dict:
         genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
         model = genai.GenerativeModel(
-            model_name="gemini-1.5-flash",
+            model_name="gemini-flash-latest",
             system_instruction=SYSTEM
         )
 

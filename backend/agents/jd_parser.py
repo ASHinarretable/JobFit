@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from typing import List, Optional, Dict
 from dotenv import load_dotenv
 from utils.json_utils import extract_json
-from utils.llm_client import get_client
+from utils.llm_client import complete_json, LLMUnavailable
 load_dotenv()
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,6 @@ def _validate(data: dict) -> dict:
 
 # ── Main function ─────────────────────────────────────────────
 async def parse_jd(text: str) -> dict:
-    client = get_client()
     truncated_text = text[:JD_MAX_CHARS]
     """
     Parse a job description and extract structured requirements.
@@ -136,35 +135,29 @@ async def parse_jd(text: str) -> dict:
     """
     for attempt in range(MAX_RETRIES):
         try:
-            resp = await client.chat.completions.create(
-                model=MODEL,
-                temperature=TEMPERATURE,
-                max_tokens=MAX_TOKENS,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": SYSTEM},
-                    {"role": "user",   "content": f"Parse this job description:\n\n{truncated_text}"}
-                ]
+            # Groq → Gemini failover so a Groq daily-cap 429 doesn't kill parsing.
+            parsed = await complete_json(
+                SYSTEM,
+                f"Parse this job description:\n\n{truncated_text}",
+                temperature=TEMPERATURE, max_tokens=MAX_TOKENS, groq_model=MODEL,
             )
-
-            raw = resp.choices[0].message.content.strip()
-            parsed = extract_json(raw)
             validated = JDResponse(**parsed)  # Pydantic validation
             if not validated.keywords:
                 raise ValueError("Invalid response structure")
             return _validate(validated.model_dump())
 
-        except json.JSONDecodeError as e:
-            logger.warning(f"[jd_parser] Attempt {attempt +1} JSON failed: {e}")
-
+        except LLMUnavailable:
+            # Both providers down — don't burn retries, surface it to the caller.
+            logger.error("[jd_parser] both providers unavailable")
+            raise
         except Exception as e:
             logger.warning(f"[jd_parser] Attempt {attempt +1} failed: {e}")
-            
+
         if attempt < MAX_RETRIES - 1:
             await asyncio.sleep(1)  # brief pause before retrying
-        
+
     logger.error("[jd_parser] All attempts failed")
-    return _validate({})         
+    return _validate({})
 
 
 # ── Test ──────────────────────────────────────────────────────

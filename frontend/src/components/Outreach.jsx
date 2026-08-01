@@ -8,6 +8,8 @@ import { useEffect, useRef, useState } from "react";
 import { postForm, getJson, postJson } from "../lib/api";
 import { gmailComposeUrl, mailtoUrl, openInNewTab, copyMessage } from "../lib/outreach";
 
+const ACCENT = "#4338ca";
+
 const PANEL = {
   background: "var(--surface)", border: "1px solid var(--border)",
   borderRadius: 14, padding: 22, marginBottom: 16,
@@ -147,16 +149,16 @@ export default function Outreach() {
     postJson("/interactions", { event: "outreach_sent", company, title: jobTitle }).catch(() => {});
   };
 
-  const confColor = { high: "#6affb4", medium: "#fbbf24", low: "#f87171" };
+  const confColor = { high: "#4338ca", medium: "#fbbf24", low: "#f87171" };
 
   return (
     <main style={{ maxWidth: 720, margin: "0 auto", padding: "40px 24px 80px" }} className="fade-up">
       <div style={{ marginBottom: 28 }}>
-        <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 11, color: "#6affb4", letterSpacing: "0.2em", marginBottom: 10 }}>
+        <div style={{ fontFamily: "'DM Mono',monospace", fontSize: 11, color: "#4338ca", letterSpacing: "0.2em", marginBottom: 10 }}>
           FIND · DRAFT · SEND
         </div>
         <h1 style={{ fontFamily: "'Syne',sans-serif", fontWeight: 800, fontSize: "clamp(26px,4vw,38px)", letterSpacing: "-0.03em", marginBottom: 8 }}>
-          Reach the human, <span style={{ color: "#6affb4" }}>not the void.</span>
+          Reach the human, <span style={{ color: "#4338ca" }}>not the void.</span>
         </h1>
         <p style={{ color: "var(--muted)", fontSize: 14, lineHeight: 1.6, maxWidth: 520 }}>
           A personalised note to a recruiter gets far more replies than the apply button.
@@ -175,7 +177,7 @@ export default function Outreach() {
           </div>
         </div>
         {resumeMode === "saved" && (
-          <div style={{ fontSize: 13, color: "#6affb4", fontFamily: "'DM Mono',monospace" }}>
+          <div style={{ fontSize: 13, color: "#4338ca", fontFamily: "'DM Mono',monospace" }}>
             ✓ Using your saved resume
           </div>
         )}
@@ -184,7 +186,7 @@ export default function Outreach() {
             border: "2px dashed var(--border2)", borderRadius: 10, padding: "22px 20px",
             textAlign: "center", cursor: "pointer", color: "var(--muted)", fontSize: 13,
           }}>
-            {file ? <span style={{ color: "#6affb4" }}>✓ {file.name}</span> : "Click to upload PDF, DOCX, or TXT"}
+            {file ? <span style={{ color: "#4338ca" }}>✓ {file.name}</span> : "Click to upload PDF, DOCX, or TXT"}
             <input ref={fileRef} type="file" accept=".pdf,.docx,.txt" style={{ display: "none" }}
               onChange={(e) => setFile(e.target.files[0])} />
           </div>
@@ -232,7 +234,7 @@ export default function Outreach() {
                 border: "1px solid var(--border)", marginBottom: 6, cursor: "pointer",
                 fontSize: 12, color: "var(--text)",
               }}>
-                <span style={{ color: "#6affb4" }}>{h.name}</span>
+                <span style={{ color: "#4338ca" }}>{h.name}</span>
                 <span style={{ color: "var(--muted)" }}> — {h.headline}</span>
               </div>
             ))}
@@ -268,7 +270,7 @@ export default function Outreach() {
       )}
 
       <button onClick={generate} disabled={busy === "draft"} style={{
-        width: "100%", padding: 15, background: "#6affb4", color: "#0a0a0f", border: "none",
+        width: "100%", padding: 15, background: "#4338ca", color: "#ffffff", border: "none",
         borderRadius: 12, fontSize: 15, fontWeight: 800, fontFamily: "'Syne',sans-serif",
         letterSpacing: "0.04em", marginBottom: 20, opacity: busy === "draft" ? 0.7 : 1,
       }}>
@@ -307,7 +309,7 @@ export default function Outreach() {
               {draft.personalization_used.map((p, i) => (
                 <span key={i} style={{
                   display: "inline-block", fontSize: 11, padding: "3px 9px", margin: "2px 3px",
-                  borderRadius: 12, background: "#6affb418", border: "1px solid #6affb440", color: "#6affb4",
+                  borderRadius: 12, background: "#4338ca18", border: "1px solid #4338ca40", color: "#4338ca",
                   fontFamily: "'DM Mono',monospace",
                 }}>{p}</span>
               ))}
@@ -333,7 +335,7 @@ export default function Outreach() {
           <div style={{ display: "flex", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
             <button onClick={() => deliver("gmail")} style={{
               flex: 1, minWidth: 150, padding: 12, borderRadius: 10, border: "none",
-              background: "#6affb4", color: "#0a0a0f", fontWeight: 700, fontSize: 13,
+              background: "#4338ca", color: "#ffffff", fontWeight: 700, fontSize: 13,
               fontFamily: "'Syne',sans-serif",
             }}>Open in Gmail →</button>
             <button onClick={() => deliver("mailto")} style={{
@@ -342,7 +344,7 @@ export default function Outreach() {
             }}>Other email app</button>
             <button onClick={doCopy} style={{
               padding: 12, borderRadius: 10, border: "1px solid var(--border2)",
-              background: "transparent", color: copied ? "#6affb4" : "var(--text)", fontSize: 13, fontFamily: "'DM Mono',monospace",
+              background: "transparent", color: copied ? "#4338ca" : "var(--text)", fontSize: 13, fontFamily: "'DM Mono',monospace",
             }}>{copied ? "✓ Copied" : "Copy"}</button>
           </div>
           <p style={{ fontSize: 11, color: "var(--muted)", marginTop: 12, lineHeight: 1.5 }}>
@@ -360,9 +362,9 @@ function ModeBtn({ active, onClick, children }) {
     <button onClick={onClick} style={{
       padding: "4px 12px", borderRadius: 8, fontSize: 11, fontFamily: "'DM Mono',monospace",
       letterSpacing: "0.06em", transition: "all .2s",
-      background: active ? "#6affb418" : "transparent",
-      border: `1px solid ${active ? "#6affb4" : "var(--border)"}`,
-      color: active ? "#6affb4" : "var(--muted)",
+      background: active ? "#4338ca18" : "transparent",
+      border: `1px solid ${active ? "#4338ca" : "var(--border)"}`,
+      color: active ? "#4338ca" : "var(--muted)",
     }}>{children}</button>
   );
 }
@@ -383,9 +385,9 @@ function EmailChip({ email, rank, onPick, active }) {
       display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer",
       padding: "5px 10px", margin: "3px 4px 3px 0", borderRadius: 8, fontSize: 12,
       fontFamily: "'DM Mono',monospace",
-      background: active ? "#6affb418" : "var(--surface2)",
-      border: `1px solid ${active ? "#6affb4" : "var(--border)"}`,
-      color: active ? "#6affb4" : "var(--text)",
+      background: active ? "#4338ca18" : "var(--surface2)",
+      border: `1px solid ${active ? "#4338ca" : "var(--border)"}`,
+      color: active ? "#4338ca" : "var(--text)",
     }}>
       {rank && <span style={{ color: "var(--muted)", fontSize: 10 }}>#{rank}</span>}
       {email}
