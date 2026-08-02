@@ -34,7 +34,7 @@ class GapResponse(BaseModel):
     score_to_reach_75_percent: List[str] = Field(default_factory=list)
  
 #constants
-MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+MODEL = os.getenv("GROQ_PARSE_MODEL") or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 TEMPERATURE = float(os.getenv("GAP_TEMPERATURE", "0.15"))
 MAX_TOKENS = int(os.getenv("GAP_MAX_TOKENS", "2800"))
 MAX_RETRIES = 3

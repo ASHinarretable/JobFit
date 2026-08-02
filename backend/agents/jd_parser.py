@@ -35,7 +35,9 @@ class JDResponse(BaseModel):
     
     
 # ── Config constants ──────────────────────────────────────────
-MODEL        = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# Parsing is high-frequency and cheap-to-get-right, so it can run on a smaller
+# model. Defaults to the main model; set GROQ_PARSE_MODEL to right-size tokens.
+MODEL        = os.getenv("GROQ_PARSE_MODEL") or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 TEMPERATURE  = float(os.getenv("JD_TEMPERATURE", "0.05"))
 MAX_TOKENS   = int(os.getenv("JD_MAX_TOKENS", "2000"))
 JD_MAX_CHARS = 6000   # ~1500 tokens, leaves room for prompt + response

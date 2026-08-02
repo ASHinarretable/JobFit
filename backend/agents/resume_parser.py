@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 MAX_RETRIES = 3
 MAX_CHARS = 6000
 BASE_DELAY = 1
+# Parsing can run on a smaller model to save tokens (set GROQ_PARSE_MODEL).
+PARSE_MODEL = os.getenv("GROQ_PARSE_MODEL") or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 class ResumeResponse(BaseModel):
   name : Optional[str]
   contact: Dict[str, Optional[str]] = Field(default_factory=dict)
@@ -187,7 +189,7 @@ async def parse_resume(text: str) -> dict:
             parsed = await complete_json(
                 SYSTEM,
                 f"Parse this resume:\n\n{truncated_text}",
-                temperature=0.05, max_tokens=2500,
+                temperature=0.05, max_tokens=2500, groq_model=PARSE_MODEL,
             )
 
             # Pydantic validation
